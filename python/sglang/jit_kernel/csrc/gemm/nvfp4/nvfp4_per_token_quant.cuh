@@ -110,7 +110,9 @@ __device__ T block_reduce_max(T val) {
 
   for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
     T other = __shfl_down_sync(mask, val, offset);
-    val = max(val, other);
+    if (lane + offset < kWarpSize && (mask & (1u << (lane + offset)))) {
+      val = max(val, other);
+    }
   }
 
   if (lane == 0) {
@@ -131,7 +133,9 @@ __device__ T block_reduce_max(T val) {
 
     for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
       T other = __shfl_down_sync(warp_mask, val, offset);
-      val = max(val, other);
+      if (lane + offset < kWarpSize && (warp_mask & (1u << (lane + offset)))) {
+        val = max(val, other);
+      }
     }
 
     if (lane == 0) {
@@ -140,6 +144,73 @@ __device__ T block_reduce_max(T val) {
   }
   __syncthreads();
   return warp_max[0];
+}
+
+template <typename T>
+__device__ T block_reduce_min(T val) {
+  constexpr int kWarpSize = 32;
+  __shared__ T warp_min[32];
+  __shared__ int warp_has_nonzero[32];
+  const T kZero = T(0);
+
+  int tid = threadIdx.x;
+  int lane = tid & (kWarpSize - 1);
+  int warp = tid / kWarpSize;
+
+  // Ignore zero values during the reduction. If all values are zero, return zero.
+  int has_nonzero = (val != kZero);
+
+  // -------------------------
+  // Step1. Warp Reduce
+  // -------------------------
+  unsigned mask = __activemask();
+
+  for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+    T other = __shfl_down_sync(mask, val, offset);
+    int other_has_nonzero = __shfl_down_sync(mask, has_nonzero, offset);
+    if (lane + offset < kWarpSize && (mask & (1u << (lane + offset)))) {
+      if (other_has_nonzero && (!has_nonzero || other < val)) {
+        val = other;
+      }
+      has_nonzero |= other_has_nonzero;
+    }
+  }
+
+  if (lane == 0) {
+    warp_min[warp] = val;
+    warp_has_nonzero[warp] = has_nonzero;
+  }
+
+  __syncthreads();
+
+  // -------------------------
+  // Step2. First Warp Reduce
+  // -------------------------
+  int num_warps = (blockDim.x + kWarpSize - 1) / kWarpSize;
+
+  if (warp == 0) {
+    val = (lane < num_warps) ? warp_min[lane] : kZero;
+    has_nonzero = (lane < num_warps) ? warp_has_nonzero[lane] : 0;
+
+    unsigned warp_mask = __ballot_sync(mask, lane < num_warps);
+
+    for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+      T other = __shfl_down_sync(warp_mask, val, offset);
+      int other_has_nonzero = __shfl_down_sync(warp_mask, has_nonzero, offset);
+      if (lane + offset < kWarpSize && (warp_mask & (1u << (lane + offset)))) {
+        if (other_has_nonzero && (!has_nonzero || other < val)) {
+          val = other;
+        }
+        has_nonzero |= other_has_nonzero;
+      }
+    }
+
+    if (lane == 0) {
+      warp_min[0] = has_nonzero ? val : kZero;
+    }
+  }
+  __syncthreads();
+  return warp_min[0];
 }
 
 // Quantizes the provided PackedVec into the uint32_t output
@@ -151,6 +222,8 @@ SGL_DEVICE uint64_t nvfp4_per_token_quant_core(BlockType& block, float* SFScaleO
   constexpr float E2M1MAX_RCP = 1.0f / E2M1MAX;
   constexpr float E4M3MAX_MUL_E2M1MAX = E4M3MAX * E2M1MAX;
   constexpr float E4M3MAX_MUL_E2M1MAX_RCP = 1.0f / E4M3MAX_MUL_E2M1MAX;
+  constexpr float E4M3MIN = 1.0f / 512.0f;
+  constexpr float E2M1MAX_MUL_E4M3MIN_RCP = 1.0f / (E2M1MAX * E4M3MIN);
   // Get absolute maximum values among the local 8 values.
   auto localMax = __habs2(block[0]);
 
@@ -166,18 +239,21 @@ SGL_DEVICE uint64_t nvfp4_per_token_quant_core(BlockType& block, float* SFScaleO
   float tokenMax = block_reduce_max(blockMax);
 
   // Outer quant factor
-  bool discard_global_scale = tokenMax < E4M3MAX_MUL_E2M1MAX;
-  float SFScaleVal = discard_global_scale ? 1.0f : tokenMax * E4M3MAX_MUL_E2M1MAX_RCP;
-  // constexpr bool discard_global_scale = false;
-  // float SFScaleVal = tokenMax * E4M3MAX_MUL_E2M1MAX_RCP;
+  bool redefine_global_scale = tokenMax < E4M3MAX_MUL_E2M1MAX;
+  float SFScaleVal = tokenMax * E4M3MAX_MUL_E2M1MAX_RCP;
+  if (redefine_global_scale) {
+    float blockMaxMin = block_reduce_min(blockMax);
+    SFScaleVal = SFScaleVal + (blockMaxMin * E2M1MAX_MUL_E4M3MIN_RCP - SFScaleVal) / 2.0f;
+  }
+
   if (threadIdx.x == 0) {
     // STG.32
     *SFScaleOut = SFScaleVal;
   }
 
   // Get the SF (max value of the vector / max value of e2m1).
-  float SFValue =
-      discard_global_scale ? blockMax * E2M1MAX_RCP : E4M3MAX * blockMax * reciprocal_approximate_ftz(tokenMax);
+  float SFValue = redefine_global_scale ? blockMax * reciprocal_approximate_ftz(SFScaleVal) * E2M1MAX_RCP
+                                        : E4M3MAX * blockMax * reciprocal_approximate_ftz(tokenMax);
   // 8 bits representation of the SF.
   uint8_t fp8SFVal;
   // Write the SF to global memory (STG.8).
@@ -189,9 +265,7 @@ SGL_DEVICE uint64_t nvfp4_per_token_quant_core(BlockType& block, float* SFScaleO
   // Recipe: final_scale = reciprocal(fp32(fp8(SFValue * SFScaleVal))) *
   //                       reciprocal(SFScaleVal))
   // float outputScale = SFValue != 0 ? (E2M1MAX * reciprocal_approximate_ftz(blockMax)) : 0.0f;
-  float outputScale = SFValue != 0 ? (discard_global_scale ? reciprocal_approximate_ftz(SFValue)
-                                                           : reciprocal_approximate_ftz(SFValue * SFScaleVal))
-                                   : 0.0f;
+  float outputScale = SFValue != 0 ? reciprocal_approximate_ftz(SFValue * SFScaleVal) : 0.0f;
 
   // Write the SF to global memory (STG.8).
   *SFout = fp8SFVal;
