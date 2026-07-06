@@ -214,8 +214,9 @@ __device__ T block_reduce_min(T val) {
 }
 
 // Quantizes the provided PackedVec into the uint32_t output
-template <typename DType, typename BlockType>
-SGL_DEVICE uint64_t nvfp4_per_token_quant_core(BlockType& block, float* SFScaleOut, uint8_t* SFout) {
+template <typename DType, typename BlockType, bool kRedefineGlobalScale = false>
+SGL_DEVICE uint64_t
+nvfp4_per_token_quant_core(BlockType& block, float* SFScaleOut, uint8_t* SFout, float globalScaleAlpha) {
   constexpr float E4M3MAX = 448.0f;
   constexpr float E2M1MAX = 6.0f;
   constexpr float E4M3MAX_RCP = 1.0f / E4M3MAX;
@@ -239,12 +240,18 @@ SGL_DEVICE uint64_t nvfp4_per_token_quant_core(BlockType& block, float* SFScaleO
   float tokenMax = block_reduce_max(blockMax);
 
   // Outer quant factor
-  bool redefine_global_scale = tokenMax < E4M3MAX_MUL_E2M1MAX;
   float SFScaleVal = tokenMax * E4M3MAX_MUL_E2M1MAX_RCP;
-  if (redefine_global_scale) {
+  bool redefineGlobalScale = false;
+  if constexpr (kRedefineGlobalScale) {
     float blockMaxMin = block_reduce_min(blockMax);
-    SFScaleVal = SFScaleVal + (blockMaxMin * E2M1MAX_MUL_E4M3MIN_RCP - SFScaleVal) / 2.0f;
+    float SFScaleUpper = blockMaxMin * E2M1MAX_MUL_E4M3MIN_RCP;
+    redefineGlobalScale = tokenMax > 0.0f && tokenMax < E4M3MAX_MUL_E2M1MAX && SFScaleUpper >= SFScaleVal;
+    if (redefineGlobalScale) {
+      SFScaleVal += (SFScaleUpper - SFScaleVal) * globalScaleAlpha;
+    }
   }
+  // Avoid 0 * reciprocal(0) for all-zero tokens.
+  SFScaleVal = tokenMax == 0.0f ? 1.0f : SFScaleVal;
 
   if (threadIdx.x == 0) {
     // STG.32
@@ -252,8 +259,10 @@ SGL_DEVICE uint64_t nvfp4_per_token_quant_core(BlockType& block, float* SFScaleO
   }
 
   // Get the SF (max value of the vector / max value of e2m1).
-  float SFValue = redefine_global_scale ? blockMax * reciprocal_approximate_ftz(SFScaleVal) * E2M1MAX_RCP
-                                        : E4M3MAX * blockMax * reciprocal_approximate_ftz(tokenMax);
+  float SFValue = tokenMax == 0.0f
+                      ? 0.0f
+                      : (redefineGlobalScale ? blockMax * reciprocal_approximate_ftz(SFScaleVal) * E2M1MAX_RCP
+                                             : E4M3MAX * blockMax * reciprocal_approximate_ftz(tokenMax));
   // 8 bits representation of the SF.
   uint8_t fp8SFVal;
   // Write the SF to global memory (STG.8).
@@ -291,9 +300,14 @@ SGL_DEVICE uint64_t nvfp4_per_token_quant_core(BlockType& block, float* SFScaleO
   return e2m1Vec;
 }
 
-template <class DType>
+template <class DType, bool kRedefineGlobalScale = false>
 __global__ void nvfp4_per_token_quant(
-    DType const* input, uint8_t* output, fp8_e4m3_t* output_sf, float* per_token_sf, int32_t hidden_size) {
+    DType const* input,
+    uint8_t* output,
+    fp8_e4m3_t* output_sf,
+    float* per_token_sf,
+    int32_t hidden_size,
+    float global_scale_alpha) {
   using namespace device;
   constexpr int BLOCK_SIZE = 16;
   auto token_id = blockIdx.x;
@@ -308,18 +322,20 @@ __global__ void nvfp4_per_token_quant(
   auto sf_out = cvt_quant_to_fp4_get_sf_out_offset<fp8_e4m3_t, 1>(
       static_cast<int>(token_id), static_cast<int>(block_id), hidden_size, output_sf);
 
-  uint64_t nvfp4_out = nvfp4_per_token_quant_core<DType, block_t>(block, token_sf, sf_out);
+  uint64_t nvfp4_out =
+      nvfp4_per_token_quant_core<DType, block_t, kRedefineGlobalScale>(block, token_sf, sf_out, global_scale_alpha);
   uint64_t* output_ptr = reinterpret_cast<uint64_t*>(output + token_id * (hidden_size / 2) + block_id * 8);
   *output_ptr = nvfp4_out;
 }
 
-template <typename DType>
+template <typename DType, bool kRedefineGlobalScale = false>
 struct Nvfp4PerTokenQuant {
   static void
   run(tvm::ffi::TensorView output,
       tvm::ffi::TensorView input,
       tvm::ffi::TensorView output_sf,
-      tvm::ffi::TensorView per_token_sf) {
+      tvm::ffi::TensorView per_token_sf,
+      double global_scale_alpha) {
     using namespace host;
     auto num_tokens = SymbolicSize{"num_tokens"};
     auto padded_num_tokens = SymbolicSize{"padded_num_tokens"};
@@ -346,6 +362,7 @@ struct Nvfp4PerTokenQuant {
     RuntimeCheck(padded_num_tokens.unwrap() % 128 == 0, "padded_num_tokens should align to 128");
     RuntimeCheck(
         padded_num_tokens.unwrap() == (num_tokens.unwrap() + 127) / 128 * 128, "padded_num_tokens mismatch num_tokens");
+    RuntimeCheck(global_scale_alpha >= 0.0 && global_scale_alpha <= 1.0, "global_scale_alpha must be in [0, 1]");
 
     cudaStream_t stream = LaunchKernel::resolve_device(device.unwrap());
     int device_id = device.unwrap().device_id;
@@ -353,12 +370,13 @@ struct Nvfp4PerTokenQuant {
     if constexpr (std::is_same_v<DType, bf16_t> || std::is_same_v<DType, fp16_t>) {
       dim3 block(_hidden_size / 16, 1, 1);
       dim3 grid(num_tokens.unwrap(), 1, 1);
-      nvfp4_per_token_quant<DType><<<grid, block, 0, stream>>>(
+      nvfp4_per_token_quant<DType, kRedefineGlobalScale><<<grid, block, 0, stream>>>(
           reinterpret_cast<DType*>(input.data_ptr()),
           reinterpret_cast<uint8_t*>(output.data_ptr()),
           reinterpret_cast<fp8_e4m3_t*>(output_sf.data_ptr()),
           reinterpret_cast<float*>(per_token_sf.data_ptr()),
-          _hidden_size);
+          _hidden_size,
+          static_cast<float>(global_scale_alpha));
     } else {
       Panic("Unsupported dtype");
     }

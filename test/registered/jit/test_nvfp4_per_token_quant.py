@@ -120,5 +120,53 @@ def test_quantize_to_fp4(dtype: torch.dtype, shape: tuple[int, int]) -> None:
     torch.testing.assert_close(per_token_scale_ans, scale_ref)
 
 
+@pytest.mark.skipif(
+    not _nvfp4_supported(), reason="NVFP4 requires compute capability >= 10.0"
+)
+def test_redefine_global_scale() -> None:
+    block_maxes = torch.tensor([1.0, 2.0, 3.0, 4.0], device="cuda")
+    x = block_maxes.repeat_interleave(BLOCK_SIZE).repeat(128, 1).to(torch.bfloat16)
+
+    _, _, default_scale = nvfp4_per_token_quant(x)
+    alpha = 0.25
+    _, _, linear_scale = nvfp4_per_token_quant(
+        x,
+        redefine_global_scale=True,
+        global_scale_alpha=alpha,
+    )
+
+    token_max = block_maxes.max()
+    block_max_min = block_maxes.min()
+    expected_default = token_max / (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX)
+    expected_upper = block_max_min / (FLOAT4_E2M1_MAX * (1.0 / 512.0))
+    expected_linear = expected_default + (expected_upper - expected_default) * alpha
+
+    torch.testing.assert_close(default_scale, expected_default.expand_as(default_scale))
+    torch.testing.assert_close(linear_scale, expected_linear.expand_as(linear_scale))
+
+
+@pytest.mark.skipif(
+    not _nvfp4_supported(), reason="NVFP4 requires compute capability >= 10.0"
+)
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"redefine_global_scale": True},
+        {
+            "redefine_global_scale": True,
+            "global_scale_alpha": 1.0,
+        },
+    ],
+)
+def test_zero_input(kwargs) -> None:
+    x = torch.zeros((128, 64), device="cuda", dtype=torch.bfloat16)
+    output, output_scale, token_scale = nvfp4_per_token_quant(x, **kwargs)
+
+    assert output.count_nonzero() == 0
+    assert output_scale.float().count_nonzero() == 0
+    torch.testing.assert_close(token_scale, torch.ones_like(token_scale))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

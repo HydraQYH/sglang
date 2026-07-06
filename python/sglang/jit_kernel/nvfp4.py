@@ -82,12 +82,15 @@ def _jit_nvfp4_quant_module() -> Module:
 
 
 @cache_once
-def _jit_nvfp4_per_token_quant_module(dtype: torch.dtype) -> Module:
-    args = make_cpp_args(dtype)
+def _jit_nvfp4_per_token_quant_module(
+    dtype: torch.dtype,
+    redefine_global_scale: bool = False,
+) -> Module:
+    args = make_cpp_args(dtype, redefine_global_scale)
     with _nvfp4_arch_env():
         return load_jit(
             "nvfp4_quant",
-            args,
+            *args,
             cuda_files=[
                 "gemm/nvfp4/nvfp4_per_token_quant.cuh",
             ],
@@ -299,9 +302,16 @@ def _nvfp4_per_token_quant_custom_op(
     output: torch.Tensor,
     output_sf: torch.Tensor,
     per_token_sf: torch.Tensor,
+    redefine_global_scale: bool = False,
+    global_scale_alpha: float = 0.0,
 ) -> None:
-    module = _jit_nvfp4_per_token_quant_module(input.dtype)
-    module.nvfp4_per_token_quant(output, input, output_sf, per_token_sf)
+    module = _jit_nvfp4_per_token_quant_module(
+        input.dtype,
+        redefine_global_scale,
+    )
+    module.nvfp4_per_token_quant(
+        output, input, output_sf, per_token_sf, global_scale_alpha
+    )
 
 
 @debug_kernel_api
@@ -344,9 +354,14 @@ def scaled_fp4_quant(
 @debug_kernel_api
 def nvfp4_per_token_quant(
     input: torch.Tensor,
+    redefine_global_scale: bool = False,
+    global_scale_alpha: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     assert input.ndim >= 1, f"input.ndim needs to be >= 1, but got {input.ndim}."
     other_dims = 1 if input.ndim == 1 else -1
+    assert 0.0 <= global_scale_alpha <= 1.0, (
+        "global_scale_alpha must be in [0, 1], " f"got {global_scale_alpha}."
+    )
     input = input.reshape(other_dims, input.shape[-1])
     m, n = input.shape
     block_size = 16
@@ -369,7 +384,14 @@ def nvfp4_per_token_quant(
 
     per_token_sf = torch.empty((m,), device=device, dtype=torch.float32)
 
-    _nvfp4_per_token_quant_custom_op(input, output, output_scale, per_token_sf)
+    _nvfp4_per_token_quant_custom_op(
+        input,
+        output,
+        output_scale,
+        per_token_sf,
+        redefine_global_scale,
+        global_scale_alpha,
+    )
     output_scale = output_scale.view(torch.float8_e4m3fn)
     return output, output_scale, per_token_sf
 
